@@ -62,6 +62,18 @@ impl ZipInfo {
 /// Valida por magic bytes (no por extensión): `PK\x03\x04` o `PK\x05\x06` (ZIP vacío).
 /// `PK\x07\x08` al inicio indica un archivo multivolumen/spanned.
 pub fn check_magic(path: &Path) -> Result<()> {
+    let metadata = std::fs::metadata(path)?;
+    if !metadata.is_file() {
+        return Err(Error::Input(
+            "Has seleccionado una carpeta u otro elemento que no es un archivo. Selecciona un ZIP."
+                .into(),
+        ));
+    }
+    if metadata.len() == 0 {
+        return Err(Error::Input(
+            "El archivo está vacío (0 bytes). Selecciona un ZIP que contenga datos.".into(),
+        ));
+    }
     let mut f = File::open(path)?;
     let mut magic = [0u8; 4];
     let n = f.read(&mut magic)?;
@@ -287,7 +299,7 @@ fn is_symlink(unix_mode: Option<u32>) -> bool {
     unix_mode.is_some_and(|m| m & 0o170000 == 0o120000)
 }
 
-fn has_precompressed_ext(name: &str) -> bool {
+pub(crate) fn has_precompressed_ext(name: &str) -> bool {
     let last = name.rsplit(['/', '\\']).next().unwrap_or(name);
     match last.rsplit_once('.') {
         Some((_, ext)) => COMPRESSED_EXTS.contains(&ext.to_ascii_lowercase().as_str()),

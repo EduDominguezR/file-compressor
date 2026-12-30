@@ -18,7 +18,7 @@ use megacompress::engine::orchestrator::{self, Analysis, Job, Report, SLOW_WARNI
 use megacompress::engine::progress::{Phase, Snapshot};
 use megacompress::engine::{Msg, Repaint};
 use megacompress::error::Error;
-use megacompress::fs::space::{plan, Verdict};
+use megacompress::fs::space::{plan_with_estimate, Verdict};
 use megacompress::util::{human_duration, human_rate, human_size};
 
 use super::{theme, widgets};
@@ -45,6 +45,7 @@ pub struct MegaApp {
     rx: Receiver<Msg>,
     cancel: CancelFlag,
     cancelling: bool,
+    cancel_started: Option<Instant>,
     snap: Option<Snapshot>,
     job_started: Option<Instant>,
     report: Option<Report>,
@@ -73,6 +74,7 @@ impl MegaApp {
             rx,
             cancel: CancelFlag::new(),
             cancelling: false,
+            cancel_started: None,
             snap: None,
             job_started: None,
             report: None,
@@ -103,7 +105,12 @@ impl MegaApp {
     }
 
     fn config(&self, mode: Mode) -> Config {
-        Config::for_system(mode, self.resources.0, self.resources.1)
+        Config::for_available(
+            mode,
+            self.resources.0,
+            self.resources.1,
+            self.analysis.as_ref().map_or(0, |a| a.info.entries),
+        )
     }
 
     fn reset_results(&mut self) {
@@ -113,6 +120,7 @@ impl MegaApp {
         self.error = None;
         self.confirm_slow = false;
         self.cancelling = false;
+        self.cancel_started = None;
         self.job_started = None;
         // Canal nuevo: descarta mensajes rezagados de un trabajo anterior.
         let (tx, rx) = unbounded();
@@ -186,6 +194,7 @@ impl MegaApp {
         let mut job = Job::new(path, self.mode);
         job.out_dir = self.dest.clone();
         job.limits = self.limits.clone();
+        job.analysis = self.analysis.clone();
         self.push_log("Iniciando compresión…");
         orchestrator::spawn(
             job,
@@ -210,9 +219,10 @@ impl MegaApp {
     fn handle(&mut self, ctx: &egui::Context, msg: Msg) {
         match msg {
             Msg::Analysis(Ok(a)) => {
-                if a.mostly_compressed {
-                    self.mode = Mode::Fast;
-                }
+                self.resources = system_resources();
+                let recommendation = orchestrator::recommend(&a, &self.config(Mode::Max));
+                self.mode = recommendation.mode;
+                self.push_log(recommendation.reason);
                 self.push_log(format!(
                     "ZIP válido: {} archivos, {} sin comprimir.",
                     a.info.files,
@@ -250,6 +260,14 @@ impl MegaApp {
                 }
             }
             Msg::Finished(r) => {
+                if let Some(started) = self.cancel_started.take() {
+                    let message = format!(
+                        "Espera tras solicitar cancelación: {:.3} s.",
+                        started.elapsed().as_secs_f64()
+                    );
+                    tracing::info!("{message}");
+                    self.push_log(message);
+                }
                 match r {
                     Ok(rep) => {
                         if self.machine.stage() == Stage::Compressing {
@@ -358,7 +376,7 @@ impl MegaApp {
             ui,
             "mode_fast",
             "Rápido (Zstandard)",
-            "Genera .tar.zst. Muy veloz y multihilo.",
+            "Termina antes y es ideal para la mayoría de los archivos.",
             self.mode == Mode::Fast,
             can_pick_mode,
         )
@@ -372,7 +390,7 @@ impl MegaApp {
             ui,
             "mode_max",
             "Máxima (7z LZMA2)",
-            "Genera .7z sólido. Menor tamaño, más lento.",
+            "Intenta conseguir un archivo más pequeño, pero puede tardar bastante más.",
             self.mode == Mode::Max,
             can_pick_mode,
         )
@@ -441,6 +459,7 @@ impl MegaApp {
             } else if widgets::full_width_secondary(ui, "CANCELAR").clicked() {
                 self.cancel.cancel();
                 self.cancelling = true;
+                self.cancel_started = Some(Instant::now());
                 self.push_log("Cancelación solicitada.");
             }
         }
@@ -461,7 +480,12 @@ impl MegaApp {
 
     fn space_plan(&self) -> Option<megacompress::fs::space::SpacePlan> {
         let a = self.analysis.as_ref()?;
-        Some(plan(&a.info, self.mode, self.free_space))
+        Some(plan_with_estimate(
+            &a.info,
+            self.mode,
+            self.free_space,
+            a.estimate(self.mode),
+        ))
     }
 
     fn stats_grid(&self, ui: &mut egui::Ui) {
@@ -483,14 +507,32 @@ impl MegaApp {
                 Mode::Fast => a.est_size_fast,
                 Mode::Max => a.est_size_max,
             })
-            .map(|b| format!("≈ {} (estimación)", human_size(b)))
+            .map(|b| {
+                let original = self.analysis.as_ref().map_or(0, |a| a.info.zip_size);
+                let change = if original > 0 {
+                    (b as f64 / original as f64 - 1.0) * 100.0
+                } else {
+                    0.0
+                };
+                format!("{} ({change:+.1} %, aprox.)", human_size(b))
+            })
             .unwrap_or_else(|| na.clone());
         let free = self
             .free_space
             .map(human_size)
             .unwrap_or_else(|| na.clone());
         let ram = format!("≈ {} (estimación)", human_size(cfg.estimated_ram()));
-        let fmt = format!(".{}", self.mode.extension());
+        let fmt = self.analysis.as_ref().map_or_else(
+            || format!(".{}", self.mode.extension()),
+            |a| {
+                format!(
+                    ".{} · {} archivos · {} sin comprimir",
+                    self.mode.extension(),
+                    a.info.files,
+                    human_size(a.info.total_bytes)
+                )
+            },
+        );
 
         let items: [(&str, String); 6] = [
             ("Tamaño original", original),
@@ -535,6 +577,9 @@ impl MegaApp {
 
     fn warnings(&self, ui: &mut egui::Ui) {
         let Some(a) = &self.analysis else { return };
+        ui.label(widgets::dim(
+            orchestrator::recommend(a, &self.config(Mode::Max)).reason,
+        ));
         let est = match self.mode {
             Mode::Fast => a.est_size_fast,
             Mode::Max => a.est_size_max,
@@ -555,7 +600,7 @@ impl MegaApp {
                     ui.colored_label(
                         theme::ERR,
                         format!(
-                            "Espacio insuficiente en el destino: se necesitan al menos {} y hay {} libres.",
+                            "Espacio insuficiente: se necesitan aprox. {} y hay {} libres. Libera espacio o elige otra carpeta.",
                             human_size(p.floor),
                             human_size(p.available.unwrap_or(0))
                         ),
@@ -576,6 +621,9 @@ impl MegaApp {
     }
 
     fn state_text(&self) -> (&'static str, Color32) {
+        if self.cancelling {
+            return ("Cancelando…", theme::WARN);
+        }
         match self.machine.stage() {
             Stage::Idle => ("En espera", theme::TEXT_DIM),
             Stage::FileSelected | Stage::Validating => ("Validando", theme::TEXT_DIM),
@@ -707,8 +755,28 @@ impl MegaApp {
                     ui.label(v);
                     ui.end_row();
                 };
-                row(ui, "Original", human_size(rep.original_size));
-                row(ui, "Final", human_size(rep.output_size));
+                row(
+                    ui,
+                    "Original",
+                    format!(
+                        "{} · {}",
+                        self.path
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .unwrap_or_default()
+                            .to_string_lossy(),
+                        human_size(rep.original_size)
+                    ),
+                );
+                row(
+                    ui,
+                    "Final",
+                    format!(
+                        "{} · {}",
+                        rep.path.file_name().unwrap_or_default().to_string_lossy(),
+                        human_size(rep.output_size)
+                    ),
+                );
                 let diff = i128::from(rep.original_size) - i128::from(rep.output_size);
                 let pct = if rep.original_size > 0 {
                     diff as f64 / rep.original_size as f64 * 100.0
@@ -743,9 +811,26 @@ impl MegaApp {
             );
         }
         ui.horizontal(|ui| {
-            if widgets::secondary_button(ui, "Abrir carpeta", true).clicked() {
+            let folder = widgets::secondary_button(ui, "Abrir carpeta", true)
+                .on_hover_text("Clic derecho: abrir archivo o copiar ruta. Teclado: Ctrl+Mayús+O / Ctrl+Mayús+C.");
+            folder.context_menu(|ui| {
+                if ui.button("Abrir archivo resultante").clicked() {
+                    if let Err(e) = open::that(&rep.path) {
+                        self.error = Some(format!("No se pudo abrir el resultado: {e}. Comprueba que tienes una aplicación para este formato."));
+                    }
+                    ui.close_menu();
+                }
+                if ui.button("Copiar ruta").clicked() {
+                    ui.ctx().copy_text(rep.path.display().to_string());
+                    self.push_log("Ruta del resultado copiada.");
+                    ui.close_menu();
+                }
+            });
+            if folder.clicked() {
                 if let Some(dir) = rep.path.parent() {
-                    let _ = open::that(dir);
+                    if let Err(e) = open::that(dir) {
+                        self.error = Some(format!("No se pudo abrir la carpeta: {e}. Copia la ruta del resultado y ábrela en el Explorador."));
+                    }
                 }
             }
             if widgets::secondary_button(ui, "Comprimir otro archivo", true).clicked() {
@@ -754,6 +839,19 @@ impl MegaApp {
                 self.machine.go(Stage::Idle);
             }
         });
+        if ui.ctx().input_mut(|i| {
+            i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::C)
+        }) {
+            ui.ctx().copy_text(rep.path.display().to_string());
+            self.push_log("Ruta del resultado copiada.");
+        }
+        if ui.ctx().input_mut(|i| {
+            i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::O)
+        }) {
+            if let Err(e) = open::that(&rep.path) {
+                self.error = Some(format!("No se pudo abrir el resultado: {e}. Comprueba la aplicación asociada al formato."));
+            }
+        }
     }
 
     fn console(&self, ui: &mut egui::Ui) {
@@ -789,8 +887,15 @@ impl eframe::App for MegaApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Arrastrar y soltar (egui::RawInput::dropped_files).
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        if let Some(p) = dropped.into_iter().find_map(|f| f.path) {
-            self.select_file(ctx, p);
+        if !dropped.is_empty() {
+            let paths: Vec<_> = dropped.into_iter().map(|f| f.path).collect();
+            match megacompress::app_state::dropped_path(&paths, self.machine.can_select()) {
+                Ok(p) => self.select_file(ctx, p.to_path_buf()),
+                Err(e) => {
+                    self.error = Some(e.to_string());
+                    self.push_log(e.to_string());
+                }
+            }
         }
         let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
         self.poll(ctx);

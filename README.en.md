@@ -14,8 +14,9 @@ Repackages a large ZIP into a more efficient container. One screen, dark mode:
 | **Maximum** | Solid LZMA2 (`sevenz-rust2`, pure Rust) | `.7z` |
 
 The output **is not a `.zip`**. The original ZIP is opened read-only and is **never modified or
-deleted**. **Compression is not guaranteed**: if more than 70 % of the content is already compressed
-(JPG, MP4, ZIP, PDF…), the app warns before starting and preselects Fast.
+deleted**. **Compression is not guaranteed**. A distributed sample weighted by size and original
+method recommends Fast for precompressed content or a small estimated advantage, and Maximum
+for a clear estimated improvement. The user can always change the mode.
 
 ![MegaCompress UI](docs/ui-window.png)
 
@@ -34,42 +35,49 @@ deleted**. **Compression is not guaranteed**: if more than 70 % of the content i
 
 ## Status
 
-Built and tested on **Windows 11** with `rustc`/`cargo` **1.99.1** (`x86_64-pc-windows-gnu`):
+Built and tested on **Windows 11** with `rustc`/`cargo` **1.100.0** (`x86_64-pc-windows-msvc`).
+Status: **ADDITIONAL VALIDATION REQUIRED**, especially UI/DPI interaction and large real archives.
 
 | Command | Result |
 |---|---|
 | `cargo fmt --check` | OK |
-| `cargo check --all-targets` | OK |
-| `cargo test --all-targets` | **98 passed, 0 failed, 7 ignored** |
-| `cargo clippy --all-targets --all-features -- -D warnings` | OK |
-| `cargo build --release` | OK (3 min 38 s for the first build) |
+| Unit tests and 9 explicit integration suites, sequentially | **111 passed, 0 failed, 3 ignored** |
+| Two explicit release measurements | **2 passed** |
+| `cargo clippy --locked --all-targets -- -D warnings` | OK |
+| `cargo build --locked --release` | OK |
 
-The executable for this release is in `dist/MegaCompress.exe`. The app was launched and captured;
-the screenshot is in [`docs/ui-window.png`](docs/ui-window.png). The visual check was done with OCR
-and pixel sampling, not a full human inspection.
+The executable is in `dist/MegaCompress.exe`. Startup and responsiveness were checked at 1014×718.
+`docs/ui-window.png` is a historical screenshot, not visual evidence for this update.
+A complete manual control walkthrough remains pending.
 
 What is **not** tested: real tens-of-GB ZIPs, a real full disk, ZIP64 >4 GiB, Linux/macOS, and peak
-RSS measurement. The RAM numbers in `mode.rs` and the UI's «estimated» sizes/times are still
+RSS for large archives. PeakWorkingSet was measured for test processes using a moderate synthetic
+ZIP, not for the GUI alone. The RAM numbers in `mode.rs` and the UI's estimated sizes/times are still
 estimates. See [`AUDIT.md`](AUDIT.md) for the honest details.
 
 ## Download and build
 
 Binary included in the repository:
 
-- [`dist/MegaCompress.exe`](dist/MegaCompress.exe) — 8,526,104 bytes
-- SHA-256: `BAEC53FA41E7C03F04323ED631B857C30E41CC0285E5F1CF17B225FCCC44E72A`
-- Depends only on system DLLs (no `libgcc` or `libstdc++`).
+- [`dist/MegaCompress.exe`](dist/MegaCompress.exe): 6,955,520 bytes
+- SHA-256: `A303DE8FFB8C75646FB8D65177A974CA2BBE2D653EFF14D2670A47309847858A`
+- MSVC build; imported DLLs were not audited in this update.
 - **Not code-signed**: Windows SmartScreen may show a warning.
 
 Build it yourself:
 
-```bash
+```powershell
+$env:CARGO_INCREMENTAL = "0"
+$env:CARGO_PROFILE_DEV_DEBUG = "0"
 cargo fmt --check
-cargo check --all-targets
-cargo test --all-targets
-cargo clippy --all-targets --all-features -- -D warnings
-cargo build --release
+cargo test --locked --lib -- --test-threads=1
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --locked --release
+# Copy the executable to dist first; then run cargo clean.
 ```
+
+See `docs/CLOSING.md` for explicit integration suites and measurements.
+Do not run stress tests on storage-constrained machines.
 
 The binary is written to `target/release/` (`megacompress.exe` on Windows).
 
@@ -77,7 +85,7 @@ The binary is written to `target/release/` (`megacompress.exe` on Windows).
 
 - **Rust ≥ 1.89** (`rustup`): `std::fs::File::try_lock` is used to lock temporary files.
 - **Windows:** MSVC toolchain (Visual Studio Build Tools, "Desktop development with C++") or GNU.
-  This release was built with `x86_64-pc-windows-gnu`. `zstd` and `bzip2` compile C code;
+  This release was built with `x86_64-pc-windows-msvc`. `zstd` and `bzip2` compile C code;
   `sevenz-rust2` does not need C.
 - **Linux:** C compiler, `pkg-config`, and GTK3 for the file dialog (`libgtk-3-dev` on
   Debian/Ubuntu), plus the usual eframe libraries (X11/Wayland, OpenGL). **Not tested in this
@@ -94,7 +102,10 @@ ZIP reader (1 thread) → CheckedReader (CRC32, size, cancellation, progress)
 ```
 
 - **UI:** sidebar (source, destination, mode, COMPRESS/CANCEL) and main area (statistics, progress
-  in three stages, console). Drag and drop a ZIP anywhere in the window.
+  in three stages, console). Drag and drop a ZIP anywhere in the window. Multiple files,
+  folders, empty files and inaccessible files receive specific messages.
+- **Result:** right-click “Abrir carpeta” to open the output or copy its path.
+  `Ctrl+Shift+O` and `Ctrl+Shift+C` are available while a result is displayed.
 - **Fast:** streaming TAR → `zstd::Encoder` (level and workers based on RAM/cores).
 - **Maximum:** small entries are grouped into solid LZMA2 blocks (64/128/256 MB depending on RAM);
   an entry larger than the block is streamed as its own block.
@@ -106,8 +117,9 @@ ZIP reader (1 thread) → CheckedReader (CRC32, size, cancellation, progress)
 - **Progress:** 0–80 % compression (decompressed bytes delivered to the Sink); during finalization
   the bar stays at 80 % and the real step is shown (no invented percentage); 90–99.5 %
   verification; 100 % only appears after the result has been published.
-- **Space:** estimated from the declared uncompressed size; only clearly infeasible cases are
-  rejected, a warning is shown in the gray zone, and a full disk during the job is detected by
+- **Space:** mode-specific sample estimate plus metadata and margin; the temporary file is not
+  counted twice. Without a sample, the original compressed size is advisory and only the metadata
+  minimum blocks the job. Space is checked again before writing. A full disk is detected by
   **system error code** (not by text), everything stops, and the temporary file is deleted (original
   untouched).
 - **Temporary files:** each operation creates `*.megacompress.lock` (locked by the OS) and
@@ -138,8 +150,8 @@ ZIP reader (1 thread) → CheckedReader (CRC32, size, cancellation, progress)
 
 ## Tests
 
-`cargo test --all-targets` in this release: **98 passed, 0 failed, 7 ignored**. The 7 ignored are the
-stability helper and the 6 stress tests (not run).
+Explicit suites: **111 passed, 0 failed, 3 ignored** (stability helper and two measurements).
+Both measurements ran separately in release and passed. The six stress tests were not run.
 
 | Group | Where | How |
 |---|---|---|
@@ -176,7 +188,12 @@ Notes:
 - A ZIP with millions of entries keeps the expected CRC map in RAM for verification.
 - The log does not rotate.
 - Maximum-mode time estimate is a ~10 MB sample × a **heuristic** thread factor.
-- Peak RSS has not been measured; the RAM budget is an estimate from `mode.rs`.
+- Measured PeakWorkingSet: 120.63 MiB Fast and 180.44 MiB Maximum, including fixture, analysis
+  and output checks in test processes. This does not establish peak memory for large ZIPs.
+- The budget uses available memory and an estimated per-entry reserve; it cannot guarantee
+  memory availability or bound arbitrarily long names.
+- Sampling reads distributed entry prefixes, not whole giant files. Below 512 KiB it does not
+  extrapolate. No same-fixture timing of the previous analysis was recorded, so no speedup is claimed.
 - The `.exe` is not code-signed.
 
 ## Project structure

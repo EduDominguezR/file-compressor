@@ -1,4 +1,46 @@
 mod common;
+
+#[test]
+fn selection_errors_are_specific() {
+    use megacompress::engine::reader_zip::check_magic;
+    let d = tempfile::tempdir().unwrap();
+    assert!(check_magic(d.path())
+        .unwrap_err()
+        .to_string()
+        .contains("carpeta"));
+    let empty = d.path().join("empty.zip");
+    std::fs::write(&empty, []).unwrap();
+    assert!(check_magic(&empty)
+        .unwrap_err()
+        .to_string()
+        .contains("vacío"));
+    assert!(check_magic(&d.path().join("missing.zip"))
+        .unwrap_err()
+        .to_string()
+        .contains("no existe"));
+    let other = d.path().join("text.txt");
+    std::fs::write(&other, b"plain text").unwrap();
+    assert!(matches!(
+        check_magic(&other),
+        Err(megacompress::error::Error::NotZip)
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn locked_input_reports_in_use() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("locked.zip");
+    std::fs::write(&path, b"PK\x03\x04test").unwrap();
+    let _lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    let error = megacompress::engine::reader_zip::check_magic(&path).unwrap_err();
+    assert!(error.to_string().contains("en uso"), "{error}");
+}
 use common::*;
 use megacompress::engine::mode::Mode;
 use megacompress::error::Error;

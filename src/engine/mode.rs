@@ -48,6 +48,16 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn for_available(mode: Mode, available: u64, cores: usize, entries: u64) -> Config {
+        let mut cfg = Self::for_system(mode, available, cores);
+        // Reserva orientativa para mapas, nombres y metadatos, además del resto del sistema.
+        let budget = (available / 2)
+            .saturating_sub(entries.saturating_mul(1024))
+            .min(RAM_BUDGET);
+        cfg.fit_to_budget(budget);
+        cfg
+    }
+
     pub fn for_system(mode: Mode, total_ram: u64, cores: usize) -> Config {
         let cores = cores.max(1) as u32;
         let (zl, zw, ll, lt, block) = if total_ram < 4 * GIB {
@@ -85,7 +95,11 @@ impl Config {
 
     /// Reduce workers → bloque → nivel hasta entrar en el presupuesto.
     pub fn fit_budget(&mut self) {
-        while self.estimated_ram() > RAM_BUDGET {
+        self.fit_to_budget(RAM_BUDGET);
+    }
+
+    fn fit_to_budget(&mut self, budget: u64) {
+        while self.estimated_ram() > budget {
             match self.mode {
                 Mode::Fast => {
                     if self.zstd_workers > 1 {
@@ -124,14 +138,14 @@ fn lzma_encoder_mem(level: u32) -> u64 {
     }
 }
 
-/// (RAM total en bytes, núcleos lógicos).
+/// (RAM disponible en bytes, núcleos lógicos), consultados fuera del dibujo.
 pub fn system_resources() -> (u64, usize) {
     let mut sys = System::new();
     sys.refresh_memory();
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    (sys.total_memory(), cores)
+    (sys.available_memory().min(sys.total_memory()), cores)
 }
 
 #[cfg(test)]
@@ -178,5 +192,17 @@ mod tests {
     fn never_zero_workers() {
         let c = Config::for_system(Mode::Fast, GIB, 1);
         assert!(c.zstd_workers >= 1);
+    }
+
+    #[test]
+    fn available_memory_and_metadata_reduce_configuration() {
+        for mode in [Mode::Fast, Mode::Max] {
+            let normal = Config::for_available(mode, 8 * GIB, 16, 10);
+            let constrained = Config::for_available(mode, 512 * MIB, 16, 100_000);
+            assert!(constrained.estimated_ram() < normal.estimated_ram());
+            assert!(constrained.estimated_ram() <= 156 * MIB);
+            let minimum = Config::for_available(mode, 0, 0, u64::MAX);
+            assert!(minimum.zstd_workers >= 1 && minimum.lzma_threads >= 1);
+        }
     }
 }

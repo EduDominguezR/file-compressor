@@ -12,10 +12,13 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("{0}")]
+    Input(String),
+
     #[error("Operación cancelada.")]
     Cancelled,
 
-    #[error("El archivo no es un ZIP válido (no empieza con la cabecera de un ZIP).")]
+    #[error("El archivo no es un ZIP válido. Selecciona un archivo ZIP compatible.")]
     NotZip,
 
     #[error(
@@ -23,13 +26,13 @@ pub enum Error {
     )]
     Multivolume,
 
-    #[error("El ZIP está cifrado (entrada «{0}»). MegaCompress no puede reempaquetar archivos cifrados.")]
+    #[error("El ZIP está cifrado (entrada «{0}»). Ábrelo con su contraseña en tu compresor y crea un ZIP sin contraseña antes de continuar.")]
     Encrypted(String),
 
-    #[error("El ZIP usa un método de compresión que no se puede procesar ({method}) en «{entry}». No se ha creado ningún archivo.")]
+    #[error("El ZIP usa un método no compatible ({method}) en «{entry}». Crea otra copia ZIP con compresión estándar e inténtalo de nuevo.")]
     UnsupportedMethod { entry: String, method: String },
 
-    #[error("El ZIP está dañado: {0}")]
+    #[error("El ZIP está dañado: {0}. Consigue otra copia del ZIP e inténtalo de nuevo.")]
     Corrupt(String),
 
     #[error("El ZIP contiene una ruta peligrosa: «{0}». Por seguridad no se continúa.")]
@@ -41,13 +44,13 @@ pub enum Error {
     #[error("El ZIP supera un límite de seguridad: {0}")]
     LimitExceeded(String),
 
-    #[error("No hay espacio suficiente en el disco de destino: se necesitan al menos {needed} y hay {available} libres.")]
+    #[error("No hay espacio suficiente en el destino: se necesitan aproximadamente {needed} y hay {available} libres. Libera espacio o elige otra carpeta.")]
     InsufficientSpace { needed: String, available: String },
 
     #[error("No hay suficiente espacio disponible en el disco para completar la operación. El archivo original permanece intacto.")]
     DiskFull,
 
-    #[error("Permiso denegado al acceder a un archivo o carpeta ({0}). El archivo original permanece intacto.")]
+    #[error("Permiso denegado al acceder a un archivo o carpeta ({0}). Comprueba los permisos o elige otra carpeta de destino. El original permanece intacto.")]
     PermissionDenied(String),
 
     #[error("Error de lectura o escritura: {0}")]
@@ -81,8 +84,19 @@ pub fn is_disk_full(e: &io::Error) -> bool {
 
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
+        tracing::warn!("error de E/S: {e:?}");
         if is_disk_full(&e) {
             Error::DiskFull
+        } else if cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)) {
+            Error::Input(
+                "El archivo está en uso por otro programa. Ciérralo allí e inténtalo de nuevo."
+                    .into(),
+            )
+        } else if e.kind() == io::ErrorKind::NotFound {
+            Error::Input(
+                "El archivo o la carpeta ya no existe. Vuelve a seleccionar el ZIP y su destino."
+                    .into(),
+            )
         } else if e.kind() == io::ErrorKind::PermissionDenied {
             Error::PermissionDenied(e.to_string())
         } else {
@@ -159,7 +173,7 @@ mod tests {
         assert!(!is_disk_full(&g), "no debe depender del texto");
         assert!(matches!(Error::from(g), Error::Io(_)));
         let n = io::Error::from(io::ErrorKind::NotFound);
-        assert!(matches!(Error::from(n), Error::Io(_)));
+        assert!(matches!(Error::from(n), Error::Input(_)));
     }
 
     #[test]

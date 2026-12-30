@@ -39,6 +39,10 @@ pub fn verify_7z_full(
     let mut buf = vec![0u8; BUF_SIZE];
 
     let result = reader.for_each_entries(|entry, data| {
+        if cancel.is_cancelled() {
+            failure = Some(Error::Cancelled);
+            return Ok(false);
+        }
         // Directorios y archivos vacíos no tienen flujo de datos: los archivos vacíos se comparan
         // aparte (más abajo), así no dependen de si el recorrido los visita o no.
         if entry.is_directory() || !entry.has_stream() {
@@ -86,6 +90,7 @@ pub fn verify_7z_full(
         .iter()
         .filter(|f| !f.is_directory() && !f.has_stream())
     {
+        cancel.check()?;
         compare_entry(expected, f.name(), 0, 0).map_err(Error::Verify)?;
         prog.entries_done += 1;
     }

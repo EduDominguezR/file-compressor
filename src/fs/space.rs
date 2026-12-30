@@ -1,19 +1,6 @@
-//! Estimación de espacio. Distingue tres cosas que NO deben confundirse:
-//!
-//! 1. **Espacio de trabajo** (`work_upper`): lo máximo que podría ocupar el temporal durante la
-//!    operación. La salida se escribe en un único temporal que luego se renombra, por lo que el
-//!    espacio de trabajo y el tamaño final coinciden; este valor es una COTA SUPERIOR teórica
-//!    (datos incompresibles + cabeceras del contenedor), no una predicción.
-//! 2. **Tamaño final estimado** (`likely`): heurística (≈ tamaño del ZIP + cabeceras). Puede ser
-//!    bastante menor o mayor; el tamaño final no se puede garantizar.
-//! 3. **Espacio disponible real** (`available`): lo que informa el sistema para el destino.
-//!
-//! Política (documentada en AUDIT.md):
-//! * `available < floor`  → error `InsufficientSpace` (ni el mínimo plausible cabe).
-//! * `floor ≤ available < work_upper` → AVISO y se continúa (no se rechazan archivos legítimos:
-//!   lo normal es que la salida sea mucho menor que la cota superior). Si el disco se llena a
-//!   mitad, el error `DiskFull` se gestiona y no queda nada a medias.
-//! * `available ≥ work_upper` → sin avisos.
+//! Un único temporal: no se duplica el tamaño al publicar.
+//! La muestra orienta el espacio requerido; sin ella solo bloquea el mínimo de metadatos.
+//! `work_upper` conserva una referencia teórica, no es el umbral de aviso.
 
 use std::path::Path;
 
@@ -52,7 +39,7 @@ pub struct SpacePlan {
     pub work_upper: u64,
     /// Estimación heurística del tamaño final.
     pub likely: u64,
-    /// Mínimo por debajo del cual es inviable intentar.
+    /// Umbral operativo estimado con margen, no una garantía matemática.
     pub floor: u64,
     /// `None` si no se pudo determinar.
     pub available: Option<u64>,
@@ -60,6 +47,15 @@ pub struct SpacePlan {
 }
 
 pub fn plan(info: &ZipInfo, mode: Mode, available: Option<u64>) -> SpacePlan {
+    plan_with_estimate(info, mode, available, None)
+}
+
+pub fn plan_with_estimate(
+    info: &ZipInfo,
+    mode: Mode,
+    available: Option<u64>,
+    estimate: Option<u64>,
+) -> SpacePlan {
     let overhead = info.entries.saturating_mul(per_entry_overhead(mode));
     // Peor caso: datos incompresibles. zstd/LZMA2 añaden ~1 % como mucho al almacenar bloques.
     let expansion = info.total_bytes / 100;
@@ -68,11 +64,16 @@ pub fn plan(info: &ZipInfo, mode: Mode, available: Option<u64>) -> SpacePlan {
         .saturating_add(expansion)
         .saturating_add(overhead)
         .saturating_add(MARGIN);
-    let likely = info.zip_size.saturating_add(overhead);
-    let floor = (info.zip_size / 2)
-        .saturating_add(overhead)
-        .saturating_add(MARGIN)
-        .min(work_upper);
+    let likely = estimate
+        .unwrap_or(info.compressed_total)
+        .saturating_add(overhead);
+    // Sin muestra, el tamaño comprimido original orienta pero no justifica bloquear.
+    let floor = if estimate.is_some() {
+        likely.saturating_add(MARGIN.min(likely / 10 + 1024 * 1024))
+    } else {
+        overhead.saturating_add(1024 * 1024)
+    };
+    let comfortable = likely.saturating_add(likely / 5).saturating_add(MARGIN);
 
     let verdict = match available {
         None => Verdict::Warn(
@@ -80,10 +81,10 @@ pub fn plan(info: &ZipInfo, mode: Mode, available: Option<u64>) -> SpacePlan {
                 .into(),
         ),
         Some(a) if a < floor => Verdict::Insufficient,
-        Some(a) if a < work_upper => Verdict::Warn(format!(
-            "El espacio libre ({}) es menor que el peor caso teórico ({}). Lo normal es que el resultado ocupe bastante menos, pero no puede garantizarse. Si el disco se llena, la operación se detiene y el original queda intacto.",
+        Some(a) if a < comfortable => Verdict::Warn(format!(
+            "Hay {} libres; se necesitan aproximadamente {} con margen. El resultado puede variar. Libera espacio o elige otra carpeta de destino; puedes continuar.",
             human_size(a),
-            human_size(work_upper)
+            human_size(comfortable)
         )),
         Some(_) => Verdict::Ok,
     };
@@ -184,7 +185,7 @@ mod tests {
     #[test]
     fn warns_instead_of_rejecting_when_between_floor_and_upper() {
         let i = info(10_000_000_000, 40_000_000_000, 100);
-        let p = plan(&i, Mode::Max, Some(20_000_000_000));
+        let p = plan_with_estimate(&i, Mode::Max, Some(11_500_000_000), Some(10_000_000_000));
         assert!(matches!(p.verdict, Verdict::Warn(_)), "{:?}", p.verdict);
         assert!(p.ensure_feasible().is_ok());
         assert!(p.warning().is_some());
@@ -193,7 +194,7 @@ mod tests {
     #[test]
     fn rejects_when_below_plausible_floor() {
         let i = info(10_000_000_000, 40_000_000_000, 100);
-        let p = plan(&i, Mode::Max, Some(1_000_000_000));
+        let p = plan_with_estimate(&i, Mode::Max, Some(1_000_000_000), Some(2_000_000_000));
         assert_eq!(p.verdict, Verdict::Insufficient);
         assert!(matches!(
             p.ensure_feasible(),
@@ -215,5 +216,51 @@ mod tests {
             plan(&i, Mode::Fast, Some(u64::MAX)).work_upper
                 > plan(&i, Mode::Max, Some(u64::MAX)).work_upper
         );
+    }
+
+    #[test]
+    fn max_far_below_zip_is_allowed() {
+        let i = info(10_000_000_000, 40_000_000_000, 100);
+        let p = plan_with_estimate(&i, Mode::Max, Some(500_000_000), Some(100_000_000));
+        assert_eq!(p.verdict, Verdict::Ok);
+        assert!(p.likely < i.zip_size / 2);
+    }
+
+    #[test]
+    fn compressed_zip_does_not_require_uncompressed_space() {
+        let i = info(5_000_000_000, 20_000_000_000, 100);
+        let p = plan_with_estimate(&i, Mode::Fast, Some(6_000_000_000), Some(4_000_000_000));
+        assert_eq!(p.verdict, Verdict::Ok);
+        assert!(p.work_upper > 20_000_000_000);
+    }
+
+    #[test]
+    fn no_sample_does_not_block_based_on_zip_fraction() {
+        let p = plan(
+            &info(10_000_000_000, 40_000_000_000, 100),
+            Mode::Max,
+            Some(500_000_000),
+        );
+        assert!(matches!(p.verdict, Verdict::Warn(_)));
+    }
+
+    #[test]
+    fn near_full_blocks_and_unknown_warns_with_sample() {
+        let i = info(1000, 2000, 1);
+        assert_eq!(
+            plan_with_estimate(&i, Mode::Fast, Some(1024), Some(2000)).verdict,
+            Verdict::Insufficient
+        );
+        assert!(matches!(
+            plan_with_estimate(&i, Mode::Fast, None, Some(2000)).verdict,
+            Verdict::Warn(_)
+        ));
+    }
+
+    #[test]
+    fn output_can_exceed_original_without_double_counting() {
+        let i = info(1000, 2000, 1);
+        let p = plan_with_estimate(&i, Mode::Fast, Some(u64::MAX), Some(2100));
+        assert_eq!(p.likely, 2100 + 1024);
     }
 }

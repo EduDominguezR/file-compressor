@@ -1,6 +1,26 @@
 //! Máquina de estados de la UI. Transiciones explícitas; cualquier otra se rechaza.
 //! Idle → FileSelected → Validating → Ready → Compressing → Finishing → Done | Cancelled | Error
 
+use crate::error::{Error, Result};
+use std::path::{Path, PathBuf};
+
+pub fn dropped_path(paths: &[Option<PathBuf>], can_select: bool) -> Result<&Path> {
+    if paths.len() != 1 {
+        return Err(Error::Input(
+            "Se admite un archivo por operación. Arrastra un único ZIP.".into(),
+        ));
+    }
+    if !can_select {
+        return Err(Error::Input("Hay una operación en curso. Espera a que termine o cancélala antes de elegir otro ZIP.".into()));
+    }
+    paths[0].as_deref().ok_or_else(|| {
+        Error::Input(
+            "No se recibió una ruta de archivo local. Guarda el ZIP y selecciónalo con Examinar."
+                .into(),
+        )
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
     Idle,
@@ -83,6 +103,19 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_never_silently_discards_files() {
+        let paths = [Some(PathBuf::from("a.zip")), Some(PathBuf::from("b.zip"))];
+        assert!(dropped_path(&paths, true)
+            .unwrap_err()
+            .to_string()
+            .contains("un archivo"));
+        assert!(dropped_path(&[None], true).is_err());
+        assert!(dropped_path(&[], true).is_err());
+        assert!(dropped_path(&paths[..1], false).is_err());
+        assert_eq!(dropped_path(&paths[..1], true).unwrap(), Path::new("a.zip"));
+    }
 
     #[test]
     fn happy_path() {

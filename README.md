@@ -14,8 +14,9 @@ Reempaqueta un ZIP grande en un contenedor más eficiente. Una pantalla, modo os
 | **Máxima** | LZMA2 sólido (`sevenz-rust2`, Rust puro) | `.7z` |
 
 El resultado **no es un `.zip`**. El ZIP original se abre en solo lectura y **nunca se modifica
-ni se elimina**. **No se garantiza reducción**: si más del 70 % del contenido son formatos ya
-comprimidos (JPG, MP4, ZIP, PDF…), la app avisa antes de empezar y preselecciona Rápido.
+ni se elimina**. **No se garantiza reducción**. La muestra repartida por tamaño y método original
+orienta la recomendación: Rápido si predominan formatos ya comprimidos o la ventaja es pequeña;
+Máxima si la muestra indica una diferencia clara. Siempre puedes cambiar el modo.
 
 ![Interfaz de MegaCompress](docs/ui-window.png)
 
@@ -34,42 +35,49 @@ comprimidos (JPG, MP4, ZIP, PDF…), la app avisa antes de empezar y preseleccio
 
 ## Estado
 
-Compilado y probado en **Windows 11** con `rustc`/`cargo` **1.99.1** (`x86_64-pc-windows-gnu`):
+Compilado y probado en **Windows 11** con `rustc`/`cargo` **1.100.0** (`x86_64-pc-windows-msvc`).
+Estado: **REQUIERE VALIDACIÓN ADICIONAL**, principalmente interacción visual/DPI y casos grandes.
 
 | Comando | Resultado |
 |---|---|
 | `cargo fmt --check` | OK |
-| `cargo check --all-targets` | OK |
-| `cargo test --all-targets` | **98 pasan, 0 fallan, 7 ignoradas** |
-| `cargo clippy --all-targets --all-features -- -D warnings` | OK |
-| `cargo build --release` | OK (3 min 38 s en la primera compilación) |
+| Unitarias y 9 suites de integración explícitas, secuenciales | **111 pasan, 0 fallan, 3 ignoradas** |
+| Dos mediciones release explícitas | **2 pasan** |
+| `cargo clippy --locked --all-targets -- -D warnings` | OK |
+| `cargo build --locked --release` | OK |
 
-El ejecutable de esta entrega está en `dist/MegaCompress.exe`. La app se lanzó y se capturó;
-la captura está en [`docs/ui-window.png`](docs/ui-window.png). La comprobación visual fue por OCR
-y muestreo de píxeles, no por inspección humana exhaustiva.
+El ejecutable está en `dist/MegaCompress.exe`. Se comprobó su arranque y respuesta en una ventana
+de 1014×718. `docs/ui-window.png` es la captura histórica, no evidencia visual de este cierre.
+No se completó el recorrido manual de controles.
 
 Lo que **no** está probado: ZIPs reales de decenas de GB, disco lleno real, ZIP64 >4 GiB,
-Linux/macOS y medición de RSS pico. Los números de RAM de `mode.rs` y los tamaños/tiempos
+Linux/macOS. Se midió PeakWorkingSet de procesos de prueba con un ZIP sintético moderado;
+no es una medición aislada de la GUI. Los números de RAM de `mode.rs` y los tamaños/tiempos
 «estimados» de la UI siguen siendo estimaciones. El detalle honesto está en [`AUDIT.md`](AUDIT.md).
 
 ## Descargar y compilar
 
 Binario incluido en el repositorio:
 
-- [`dist/MegaCompress.exe`](dist/MegaCompress.exe) — 8 526 104 bytes
-- SHA-256: `BAEC53FA41E7C03F04323ED631B857C30E41CC0285E5F1CF17B225FCCC44E72A`
-- Solo depende de DLLs del sistema (no necesita `libgcc` ni `libstdc++`).
+- [`dist/MegaCompress.exe`](dist/MegaCompress.exe): 6 955 520 bytes
+- SHA-256: `A303DE8FFB8C75646FB8D65177A974CA2BBE2D653EFF14D2670A47309847858A`
+- Compilación MSVC; no se auditó la lista de DLLs en este cierre.
 - **No está firmado digitalmente**: Windows SmartScreen puede mostrar un aviso.
 
 Para compilarlo tú mismo:
 
-```bash
+```powershell
+$env:CARGO_INCREMENTAL = "0"
+$env:CARGO_PROFILE_DEV_DEBUG = "0"
 cargo fmt --check
-cargo check --all-targets
-cargo test --all-targets
-cargo clippy --all-targets --all-features -- -D warnings
-cargo build --release
+cargo test --locked --lib -- --test-threads=1
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --locked --release
+# Copiar primero el ejecutable a dist; después: cargo clean
 ```
+
+Para todas las suites concretas y mediciones, consulta `docs/CLOSING.md`.
+No ejecutes estrés en equipos con poco almacenamiento.
 
 El binario queda en `target/release/` (`megacompress.exe` en Windows).
 
@@ -77,7 +85,7 @@ El binario queda en `target/release/` (`megacompress.exe` en Windows).
 
 - **Rust ≥ 1.89** (`rustup`): se usa `std::fs::File::try_lock` para el bloqueo de temporales.
 - **Windows:** toolchain MSVC (Visual Studio Build Tools, carga «Desarrollo para el escritorio
-  con C++») o GNU. Esta entrega se compiló con `x86_64-pc-windows-gnu`. `zstd` y `bzip2`
+  con C++») o GNU. Esta entrega se compiló con `x86_64-pc-windows-msvc`. `zstd` y `bzip2`
   compilan C; `sevenz-rust2` no necesita C.
 - **Linux:** compilador C, `pkg-config` y, para el diálogo de archivos, GTK3
   (`libgtk-3-dev` en Debian/Ubuntu), más las librerías habituales de eframe (X11/Wayland, OpenGL).
@@ -95,7 +103,9 @@ lector ZIP (1 hilo) → CheckedReader (CRC32, tamaño, cancelación, progreso)
 
 - **Interfaz:** barra lateral (origen, destino, modo, COMPRIMIR/CANCELAR) y área principal
   (estadísticas, progreso en tres etapas, consola). Arrastrar y soltar un ZIP funciona en toda
-  la ventana.
+  la ventana. Varios archivos, una carpeta, archivo vacío o inaccesible producen avisos específicos.
+- **Resultado:** clic derecho sobre «Abrir carpeta» permite abrir el resultado o copiar su ruta.
+  También funcionan `Ctrl+Mayús+O` y `Ctrl+Mayús+C` cuando hay un resultado.
 - **Rápido:** TAR en streaming → `zstd::Encoder` (nivel y workers según RAM/núcleos).
 - **Máxima:** las entradas pequeñas se agrupan en bloques sólidos LZMA2 (64/128/256 MB según RAM);
   una entrada mayor que el bloque se transmite en streaming como bloque propio.
@@ -107,8 +117,9 @@ lector ZIP (1 hilo) → CheckedReader (CRC32, tamaño, cancelación, progreso)
 - **Progreso:** 0–80 % compresión (bytes descomprimidos entregados al Sink); durante la finalización
   la barra queda en 80 % y se muestra el paso real (sin porcentaje inventado); 90–99,5 % verificación;
   el 100 % solo aparece cuando el resultado ya está publicado.
-- **Espacio:** se estima con el tamaño descomprimido declarado; se rechaza solo lo claramente
-  inviable, se avisa en la zona gris y un disco lleno a mitad de proceso se detecta por **código de
+- **Espacio:** estimación por modalidad más metadatos y margen, sin contar dos veces el temporal.
+  Sin muestra, el tamaño comprimido original orienta y solo bloquea el mínimo de metadatos.
+  Se vuelve a consultar al comenzar; un disco lleno a mitad de proceso se detecta por **código de
   error del sistema** (no por texto), se detiene todo y se borra el temporal (original intacto).
 - **Temporales:** cada operación crea `*.megacompress.lock` (bloqueado por el SO) y
   `*.megacompress.tmp`. Dos instancias no se pisan; la limpieza nunca borra un temporal activo y
@@ -140,8 +151,9 @@ lector ZIP (1 hilo) → CheckedReader (CRC32, tamaño, cancelación, progreso)
 
 ## Pruebas
 
-`cargo test --all-targets` en esta entrega: **98 pasan, 0 fallan, 7 ignoradas**. Las 7 ignoradas son
-el helper de estabilidad y las 6 pruebas de estrés (no ejecutadas).
+Suites explícitas de este cierre: **111 pasan, 0 fallan, 3 ignoradas** (helper de estabilidad
+y dos mediciones). Las dos mediciones se ejecutaron aparte en release y pasaron.
+Las seis pruebas de estrés no se ejecutaron.
 
 | Grupo | Dónde | Cómo |
 |---|---|---|
@@ -179,7 +191,13 @@ Notas:
 - Un ZIP con millones de entradas guarda en RAM el mapa de CRCs esperados para verificar.
 - El log no rota.
 - La estimación de tiempo de Máxima es una muestra de ~10 MB × factor de hilos **heurístico**.
-- No se ha medido el RSS pico real; el presupuesto de RAM es una estimación de `mode.rs`.
+- PeakWorkingSet medido: 120,63 MiB Rápido y 180,44 MiB Máxima, incluyendo fixture, análisis
+  y comprobación del resultado en procesos de prueba. No representa el pico con ZIPs grandes.
+- El presupuesto usa RAM disponible y una reserva orientativa por entradas; no garantiza memoria
+  suficiente si otros procesos la consumen ni acota nombres arbitrariamente largos.
+- La muestra usa prefijos de entradas repartidas, no el interior completo de archivos gigantes.
+  Si no alcanza 512 KiB, se omite la extrapolación. El análisis anterior no se cronometró con
+  el mismo fixture; no se afirma una mejora de velocidad.
 - El `.exe` no está firmado digitalmente.
 
 ## Estructura del proyecto

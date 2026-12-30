@@ -25,7 +25,7 @@ use crate::engine::sink_tar_zst::TarZstSink;
 use crate::engine::{Msg, Repaint, BUF_SIZE};
 use crate::error::{Error, Result};
 use crate::fs::atomic::{cleanup_orphans, commit_no_clobber, OpGuard, OpLock};
-use crate::fs::space::{free_space, plan};
+use crate::fs::space::{free_space, plan_with_estimate};
 use crate::verify::{archive_check, zst_check};
 
 /// Si la estimación de "Máxima" supera esto, la UI pide confirmación.
@@ -47,6 +47,49 @@ pub struct Analysis {
     pub est_max: Option<Duration>,
     /// Temporales abandonados que se eliminaron en el destino al analizar.
     pub cleaned_orphans: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Recommendation {
+    pub mode: Mode,
+    pub reason: &'static str,
+}
+
+pub fn recommend(a: &Analysis, cfg_max: &Config) -> Recommendation {
+    let (mode, reason) = if a.precompressed_fraction >= COMPRESSED_THRESHOLD {
+        (
+            Mode::Fast,
+            "Rápido: predominan archivos que ya están comprimidos.",
+        )
+    } else if cfg_max.lzma_threads == 1 && a.est_max.is_some_and(|t| t > SLOW_WARNING) {
+        (
+            Mode::Fast,
+            "Rápido: Máxima podría tardar bastante con los recursos disponibles.",
+        )
+    } else if matches!((a.est_size_fast, a.est_size_max), (Some(f), Some(m))
+        if f > 0 && m < f && f - m > f / 10
+            && f - m > 1024 * 1024)
+    {
+        (
+            Mode::Max,
+            "Máxima: la muestra indica un archivo más pequeño; puede tardar bastante más.",
+        )
+    } else {
+        (
+            Mode::Fast,
+            "Rápido: la muestra no indica una ventaja clara de Máxima.",
+        )
+    };
+    Recommendation { mode, reason }
+}
+
+impl Analysis {
+    pub fn estimate(&self, mode: Mode) -> Option<u64> {
+        match mode {
+            Mode::Fast => self.est_size_fast,
+            Mode::Max => self.est_size_max,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +116,8 @@ pub struct Job {
     pub config: Option<Config>,
     /// Solo tests: simula el espacio libre del destino.
     pub free_space_override: Option<u64>,
+    /// Análisis previo de la UI; solo se reutiliza si los metadatos siguen coincidiendo.
+    pub analysis: Option<Analysis>,
 }
 
 impl Job {
@@ -84,6 +129,7 @@ impl Job {
             limits: Limits::from_env(),
             config: None,
             free_space_override: None,
+            analysis: None,
         }
     }
 
@@ -106,18 +152,18 @@ pub fn analyze(path: &Path, dest_dir: &Path, limits: &Limits) -> Result<Analysis
     let info = reader_zip::inspect(path, limits)?;
     let fraction = info.precompressed_fraction();
     let (ram, cores) = system_resources();
-    let cfg_max = Config::for_system(Mode::Max, ram, cores);
-    let cfg_fast = Config::for_system(Mode::Fast, ram, cores);
+    let cfg_max = Config::for_available(Mode::Max, ram, cores, info.entries);
+    let cfg_fast = Config::for_available(Mode::Fast, ram, cores, info.entries);
 
     let sample = read_sample(path);
     let (mut est_fast, mut est_max, mut est_time) = (None, None, None);
     if let Some(sample) = sample {
         let n = sample.len() as f64;
         if let Ok(c) = zstd::bulk::compress(&sample, cfg_fast.zstd_level) {
-            est_fast = Some((info.total_bytes as f64 * (c.len() as f64 / n)) as u64);
+            est_fast = Some(extrapolate(&info, c.len() as f64 / n));
         }
         if let Some((bytes, secs)) = sample_max(&sample, &cfg_max) {
-            est_max = Some((info.total_bytes as f64 * (bytes as f64 / n)) as u64);
+            est_max = Some(extrapolate(&info, bytes as f64 / n));
             let single_bps = n / secs.max(1e-3);
             // Heurística (NO medida): escalado sublineal por hilos del LZMA2 multihilo.
             let eff = 1.0 + 0.7 * (cfg_max.lzma_threads.saturating_sub(1)) as f64;
@@ -125,6 +171,10 @@ pub fn analyze(path: &Path, dest_dir: &Path, limits: &Limits) -> Result<Analysis
                 info.total_bytes as f64 / (single_bps * eff).max(1.0),
             ));
         }
+    }
+    if info.precompressed_bytes == info.total_bytes {
+        est_fast = Some(info.total_bytes);
+        est_max = Some(info.total_bytes);
     }
     Ok(Analysis {
         info,
@@ -137,21 +187,57 @@ pub fn analyze(path: &Path, dest_dir: &Path, limits: &Limits) -> Result<Analysis
     })
 }
 
-/// Lee ~10 MB iniciales descomprimidos. `None` si es demasiado poco para extrapolar.
+fn extrapolate(info: &ZipInfo, ratio: f64) -> u64 {
+    let plain = info.total_bytes.saturating_sub(info.precompressed_bytes);
+    ((plain as f64 * ratio) as u64).saturating_add(info.precompressed_bytes)
+}
+
+/// 40 tramos del índice por método original, ponderados por bytes; solo prefijos.
+/// Los formatos ya comprimidos se estiman aparte, sin descomprimirlos para la muestra.
 fn read_sample(path: &Path) -> Option<Vec<u8>> {
     let file = std::fs::File::open(path).ok()?;
     let mut zip = zip::ZipArchive::new(BufReader::with_capacity(BUF_SIZE, file)).ok()?;
-    let mut sample: Vec<u8> = Vec::with_capacity(SAMPLE_BYTES);
+    let mut groups = [(0usize, 0u64, 0u64); 160];
     for i in 0..zip.len() {
-        if sample.len() >= SAMPLE_BYTES {
-            break;
-        }
-        let mut f = zip.by_index(i).ok()?;
-        if f.is_dir() {
+        let region = i * 40 / zip.len();
+        let f = zip.by_index_raw(i).ok()?;
+        if f.is_dir()
+            || f.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000)
+            || reader_zip::has_precompressed_ext(f.name())
+        {
             continue;
         }
-        let room = (SAMPLE_BYTES - sample.len()) as u64;
-        let _ = Read::by_ref(&mut f).take(room).read_to_end(&mut sample);
+        let method = match f.compression() {
+            zip::CompressionMethod::Stored => 0,
+            zip::CompressionMethod::Deflated => 1,
+            zip::CompressionMethod::Bzip2 => 2,
+            _ => 3,
+        };
+        let g = &mut groups[region * 4 + method];
+        g.2 = g.2.checked_add(f.size())?;
+        if f.size() > g.1 {
+            g.0 = i;
+            g.1 = f.size();
+        }
+    }
+    let total = groups
+        .iter()
+        .try_fold(0u64, |sum, g| sum.checked_add(g.2))?;
+    if total == 0 {
+        return None;
+    }
+    let mut sample = Vec::with_capacity(SAMPLE_BYTES);
+    for (index, size, weight) in groups {
+        if size == 0 {
+            continue;
+        }
+        let quota = ((SAMPLE_BYTES as u128 * weight as u128) / total as u128) as u64;
+        let room = quota.min(size).min((SAMPLE_BYTES - sample.len()) as u64);
+        let mut f = zip.by_index(index).ok()?;
+        Read::by_ref(&mut f)
+            .take(room)
+            .read_to_end(&mut sample)
+            .ok()?;
     }
     (sample.len() >= SAMPLE_MIN_BYTES).then_some(sample)
 }
@@ -241,7 +327,17 @@ pub fn run(
 
     // Espacio ANTES de empezar (el error de disco lleno DURANTE la escritura se gestiona aparte).
     let avail = job.free_space_override.or_else(|| free_space(&out_dir));
-    let space = plan(&info, job.mode, avail);
+    let estimate = job
+        .analysis
+        .as_ref()
+        .filter(|a| {
+            a.info.zip_size == info.zip_size
+                && a.info.total_bytes == info.total_bytes
+                && a.info.entries == info.entries
+                && a.info.compressed_total == info.compressed_total
+        })
+        .and_then(|a| a.estimate(job.mode));
+    let space = plan_with_estimate(&info, job.mode, avail, estimate);
     if let Some(w) = space.warning() {
         n.log(format!("Aviso de espacio: {w}"));
     }
@@ -249,7 +345,7 @@ pub fn run(
 
     let cfg = job.config.clone().unwrap_or_else(|| {
         let (ram, cores) = system_resources();
-        Config::for_system(job.mode, ram, cores)
+        Config::for_available(job.mode, ram, cores, info.entries)
     });
     n.log(format!(
         "Modo {:?}: zstd nivel {} ({} hilos) · LZMA2 nivel {} ({} hilos, bloque {} MB) · RAM estimada {} MB",
@@ -459,7 +555,18 @@ pub fn spawn_analyze(
         .spawn({
             let (tx, repaint) = (tx.clone(), repaint.clone());
             move || {
-                let r = analyze(&path, &dest, &limits);
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    analyze(&path, &dest, &limits)
+                }))
+                .unwrap_or_else(|_| {
+                    Err(Error::Internal(
+                        "El análisis terminó de forma inesperada. Vuelve a seleccionar el ZIP."
+                            .into(),
+                    ))
+                });
+                if let Err(e) = &r {
+                    tracing::error!("análisis terminado con error: {e:?}");
+                }
                 let _ = tx.send(Msg::Analysis(r));
                 if let Some(rp) = &repaint {
                     rp();
@@ -468,5 +575,82 @@ pub fn spawn_analyze(
         });
     if let Err(e) = spawned {
         let _ = tx.send(Msg::Analysis(Err(Error::from(e))));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn analysis(fast: Option<u64>, max: Option<u64>, fraction: f64) -> Analysis {
+        Analysis {
+            info: ZipInfo {
+                zip_size: 20_000_000,
+                total_bytes: 40_000_000,
+                entries: 10,
+                files: 10,
+                precompressed_bytes: 0,
+                symlinks: 0,
+                compressed_total: 20_000_000,
+            },
+            mostly_compressed: fraction >= COMPRESSED_THRESHOLD,
+            precompressed_fraction: fraction,
+            est_size_fast: fast,
+            est_size_max: max,
+            est_max: None,
+            cleaned_orphans: 0,
+        }
+    }
+
+    #[test]
+    fn recommendations_require_clear_measured_advantage() {
+        let cfg = Config::for_system(Mode::Max, 8 * 1024 * 1024 * 1024, 4);
+        assert_eq!(
+            recommend(&analysis(Some(20_000_000), Some(10_000_000), 0.0), &cfg).mode,
+            Mode::Max
+        );
+        for a in [
+            analysis(Some(20_000_000), Some(19_000_000), 0.0),
+            analysis(Some(20_000_000), Some(10_000_000), 0.8),
+            analysis(None, None, 0.0),
+            analysis(Some(0), Some(0), 0.0),
+            analysis(Some(20_000_000), Some(25_000_000), 0.0),
+        ] {
+            assert_eq!(recommend(&a, &cfg).mode, Mode::Fast);
+        }
+        let mut slow = analysis(Some(20_000_000), Some(10_000_000), 0.0);
+        slow.est_max = Some(SLOW_WARNING + Duration::from_secs(1));
+        let low = Config::for_system(Mode::Max, 2 * 1024 * 1024 * 1024, 1);
+        assert_eq!(recommend(&slow, &low).mode, Mode::Fast);
+    }
+
+    #[test]
+    fn sample_is_distributed_bounded_and_excludes_media() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("sample.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for i in 0..40u8 {
+            zip.start_file(format!("{i}.txt"), options).unwrap();
+            zip.write_all(&vec![i; 300 * 1024]).unwrap();
+        }
+        zip.start_file("photo.jpg", options).unwrap();
+        zip.write_all(&vec![255; 1024 * 1024]).unwrap();
+        zip.finish().unwrap();
+        let sample = read_sample(&path).unwrap();
+        assert!(sample.len() <= SAMPLE_BYTES);
+        assert!(sample.contains(&0));
+        assert!(sample.contains(&39));
+        assert!(!sample.contains(&255));
+        assert!(
+            sample
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                >= 30
+        );
     }
 }

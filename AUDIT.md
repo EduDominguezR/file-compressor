@@ -1,5 +1,45 @@
 # Auditoría de MegaCompress
 
+## Cierre funcional del 29 de diciembre de 2026
+
+**Estado actual: REQUIERE VALIDACIÓN ADICIONAL.**
+
+La auditoría histórica que sigue corresponde al ZIP recibido. Los resultados actuales,
+las decisiones H1–H9, los cambios y los pendientes están en [docs/CLOSING.md](docs/CLOSING.md).
+
+- Windows 11, Rust/Cargo 1.100.0, host `x86_64-pc-windows-msvc`.
+- Línea base ejecutada: 98 aprobadas, 0 fallidas; estrés excluido.
+- Final: 111 aprobadas, 0 fallidas, 3 ignoradas en suites explícitas. Las dos mediciones
+  ignoradas por defecto se ejecutaron aparte en release: ambas aprobadas.
+- Formato, Clippy `--all-targets -- -D warnings` y build release correctos.
+- Binario: 6 955 520 bytes, sin firma. SHA-256:
+  `A303DE8FFB8C75646FB8D65177A974CA2BBE2D653EFF14D2670A47309847858A`.
+- Muestreo repartido por tramo/método y ponderado por bytes; formatos precomprimidos aparte.
+  Recomendación comprobada con pruebas puras y selección final del usuario.
+- Espacio según muestra/modo, metadatos y margen. Sin muestra no bloquea por un porcentaje
+  arbitrario del ZIP. Consulta de espacio nuevamente al comenzar. Un único temporal.
+- Drop múltiple explícitamente rechazado; mensajes para carpeta, vacío, inexistente,
+  archivo bloqueado y ZIP inválido.
+- RAM disponible y reserva orientativa para metadatos; sin cambios de motores ni dependencias.
+- PeakWorkingSet medido con fixture sintético de 16,3 MB: 126 488 576 bytes Rápido,
+  189 202 432 bytes Máxima. Incluye todo el proceso de prueba, no solo el motor.
+- Cancelación release medida: 0,001108 s Rápido; 3,366066 s Máxima con 12 MiB
+  de ruido en bloque pendiente. No son máximos garantizados.
+- Arranque GUI y respuesta confirmados a 1014×718. Recorrido manual completo, DPI y
+  evidencia visual válida de los estados siguen pendientes.
+- `theme.rs`, `widgets.rs`, `Cargo.toml`, `Cargo.lock`, `atomic.rs` y `verify/crc.rs`
+  idénticos al adjunto, comprobados por hash.
+- `cargo clean` ejecutado: 5789 archivos, 2,1 GiB según Cargo. Target eliminado.
+  Espacio libre tras limpieza: 42 156 945 408 bytes (39,26 GiB).
+
+No se ejecutó `tests/stress.rs`, no se llenó el SSD, no se generó ZIP64 real >4 GiB.
+Permisos denegados están cubiertos por clasificación sintética; no se ejecutó una prueba
+ACL real en Windows. El archivo en uso sí se comprobó con un handle exclusivo real.
+No se afirma mejora de velocidad de análisis: falta comparación anterior/posterior
+con el mismo fixture. Las estimaciones siguen sin ser garantías.
+
+## Auditoría histórica incluida en el adjunto (2026-11-01)
+
 **Estado:** compilado, probado y empaquetado en Windows. Esta auditoría sustituye a la anterior,
 que decía «no se ha compilado ni ejecutado nada»; eso ya no es cierto.
 
